@@ -599,7 +599,7 @@ mod tests {
             Lamports(5_000),
             Slot(120),
             Some(73.0),
-            Some(Slot(119)),
+            Some(119),
         )
         .unwrap();
         assert_eq!(wsol_inputs.lamports_per_base_raw.observed_slot, Slot(120));
@@ -623,7 +623,7 @@ mod tests {
             Lamports(5_000),
             Slot(120),
             Some(73.0),
-            Some(Slot(119)),
+            Some(119),
         )
         .unwrap();
         assert_eq!(usdc_fresh.lamports_per_base_raw.observed_slot, Slot(119));
@@ -647,7 +647,7 @@ mod tests {
             Lamports(5_000),
             Slot(120),
             Some(73.0),
-            Some(Slot(110)),
+            Some(110),
         )
         .unwrap();
         assert!(

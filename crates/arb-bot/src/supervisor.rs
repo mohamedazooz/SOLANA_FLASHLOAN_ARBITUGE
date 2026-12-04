@@ -1165,7 +1165,7 @@ impl Supervisor {
 
                     if let Some(cand) = best {
                         let hurdle = arb_risk::minimum_net_profit_hurdle_lamports(
-                            Lamports(max_sizing),
+                            TokenAmount(max_sizing),
                             Lamports(self.config.strategy.min_net_profit_abs),
                             self.config.strategy.min_net_profit_bps,
                         )
@@ -1233,7 +1233,7 @@ impl Supervisor {
                 let entry = acc.entry(p.protocol.as_str()).or_default();
                 entry.0 += 1;
                 if let Some(fee) = p.fee_bps() {
-                    entry.1 += u64::from(fee);
+                    entry.1 += fee;
                     entry.2 += 1;
                 }
             }

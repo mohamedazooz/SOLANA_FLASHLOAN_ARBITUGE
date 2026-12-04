@@ -141,7 +141,7 @@ impl PumpFeesFeeConfig {
         })
     }
 
-    fn select_for_pool(
+    pub fn select_for_pool(
         &self,
         canonical: bool,
         quote_mint: &Pubkey,
@@ -166,6 +166,46 @@ impl PumpFeesFeeConfig {
                 .unwrap_or(self.flat_fees)
                 .validate()
         }
+    }
+
+    /// Select the authoritative Pump.fun bonding-curve fee schedule (in whole BPS)
+    /// from an owner- and PDA-verified `FeeConfig` account.
+    pub fn select_pump_fun_fee_bps(
+        &self,
+        state: &arb_types::PumpFunState,
+        expected_bump: u8,
+    ) -> Result<u16> {
+        if self.bump != expected_bump {
+            return Err(ArbError::InvalidInput(
+                "Pump.fun FeeConfig bump does not match canonical PDA".into(),
+            ));
+        }
+        if state.virtual_token_reserves == 0 {
+            return Err(ArbError::InvalidInput(
+                "Pump.fun virtual token reserves are zero".into(),
+            ));
+        }
+        let wsol = parse_program_id(WSOL_MINT)?;
+        let market_cap = u128::from(state.virtual_sol_reserves)
+            .checked_mul(u128::from(state.token_total_supply))
+            .ok_or(ArbError::Overflow)?
+            / u128::from(state.virtual_token_reserves);
+        let mut fees = self.select_for_pool(true, &wsol, market_cap)?;
+        if state.creator == Pubkey::default() {
+            fees.creator = 0;
+        }
+        let total_bps = fees
+            .validate()?
+            .lp
+            .checked_add(fees.protocol)
+            .and_then(|v| v.checked_add(fees.creator))
+            .ok_or(ArbError::Overflow)?;
+        if total_bps == 0 {
+            return Err(ArbError::InvalidInput(
+                "Pump.fun FeeConfig resolved zero fee".into(),
+            ));
+        }
+        u16::try_from(total_bps).map_err(|_| ArbError::Overflow)
     }
 }
 

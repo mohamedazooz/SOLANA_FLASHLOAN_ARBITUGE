@@ -751,6 +751,7 @@ async fn main() -> Result<()> {
                     probe_attempts: 0,
                     probe_rejections: 0,
                     analytical_seed,
+                    analytical_seed,
                 })
             };
 

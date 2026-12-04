@@ -714,17 +714,57 @@ impl Supervisor {
             .unwrap_or(max_per_venue.saturating_mul(5));
         let refresh_secs = self.config.strategy.discovery_refresh_secs.unwrap_or(60);
 
+        let discovery_cache_path = std::path::PathBuf::from("data/discovery_cache.json");
+        let mut needs_immediate_bg_discovery = false;
         if self.config.strategy.http_discovery_enabled {
-            let discovered = disc.discover(&disc_cfg).await;
-            if !discovered.is_empty() {
-                let disc_cnt = discovered.len();
+            if let Some(cached) = arb_ingest::PoolDiscovery::load_watch_set_cache(
+                &discovery_cache_path,
+                Duration::from_secs(600),
+            ) {
+                let disc_cnt = cached.len();
                 {
                     let mut reg_write = self.registry.write();
-                    arb_ingest::register_discovered(&mut reg_write, &discovered);
+                    arb_ingest::register_discovered(&mut reg_write, &cached);
                 }
+                needs_immediate_bg_discovery = true;
                 info!(
-                    "🎯 Successfully registered {disc_cnt} discovered liquid pools into MultiDexRegistry"
+                    "⚡ Seeded {disc_cnt} pools from fresh discovery cache — launching WebSocket ingestion immediately with async background refresh"
                 );
+            } else {
+                info!(
+                    "🔍 HTTP catalog discovery enabled — fetching active multi-DEX pools in parallel across Raydium, Orca, Meteora (DLMM/DAMM v2), and Pump.fun..."
+                );
+                match tokio::time::timeout(Duration::from_secs(15), disc.discover(&disc_cfg)).await
+                {
+                    Ok(discovered) if !discovered.is_empty() => {
+                        let disc_cnt = discovered.len();
+                        {
+                            let mut reg_write = self.registry.write();
+                            arb_ingest::register_discovered(&mut reg_write, &discovered);
+                        }
+                        if let Err(e) = arb_ingest::PoolDiscovery::save_watch_set_cache(
+                            &discovery_cache_path,
+                            &discovered,
+                        ) {
+                            debug!("discovery cache write failed: {e}");
+                        }
+                        info!(
+                            "🎯 Successfully registered {disc_cnt} discovered liquid pools into MultiDexRegistry"
+                        );
+                    }
+                    Ok(_) => {
+                        needs_immediate_bg_discovery = true;
+                        warn!(
+                            "Initial HTTP discovery returned 0 pools — continuing with baseline registry and retrying asynchronously"
+                        );
+                    }
+                    Err(_) => {
+                        needs_immediate_bg_discovery = true;
+                        warn!(
+                            "Initial HTTP discovery timed out after 15s — launching WebSocket ingestion now and continuing discovery in background"
+                        );
+                    }
+                }
             }
         } else {
             info!(
@@ -1202,10 +1242,15 @@ impl Supervisor {
             let reg_worker_disc = Arc::clone(&self.registry);
             let cancel_disc = cancel_token.clone();
             let hw_client_for_disc = hw_client_opt.clone();
+            let cache_path_worker = discovery_cache_path.clone();
             tokio::spawn(async move {
                 let period = Duration::from_secs(refresh_secs.max(30));
-                let mut interval =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                let first_tick = if needs_immediate_bg_discovery {
+                    tokio::time::Instant::now()
+                } else {
+                    tokio::time::Instant::now() + period
+                };
+                let mut interval = tokio::time::interval_at(first_tick, period);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
@@ -1213,6 +1258,12 @@ impl Supervisor {
                         _ = interval.tick() => {
                             let pools = disc_worker.discover(&disc_cfg).await;
                             if !pools.is_empty() {
+                                if let Err(e) = arb_ingest::PoolDiscovery::save_watch_set_cache(
+                                    &cache_path_worker,
+                                    &pools,
+                                ) {
+                                    debug!("discovery cache update failed: {e}");
+                                }
                                 let updated_pools = {
                                     let mut reg_write = reg_worker_disc.write();
                                     arb_ingest::register_discovered(&mut reg_write, &pools);

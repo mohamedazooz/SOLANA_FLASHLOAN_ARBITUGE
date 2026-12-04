@@ -61,17 +61,30 @@ fn raydium_v4_authority(stored_bump: u8) -> Option<Pubkey> {
 }
 
 /// Validate legacy SPL token vault fields used by AMM v4. Frozen, delegated,
-/// or close-authority vaults are rejected before reserves enter a quote.
+/// or close-authority vaults are rejected before reserves enter a quote. Native
+/// WSOL vaults carry `is_native = Some(rent_exempt_reserve)` in SPL Token; all
+/// other mints must have `is_native = None`.
 fn decode_v4_token_vault(data: &[u8], mint: Pubkey, authority: Pubkey) -> Option<u64> {
     if data.len() != 165
         || data.get(0..32)? != mint.as_ref()
         || data.get(32..64)? != authority.as_ref()
         || data.get(72..76)? != [0, 0, 0, 0]
         || data.get(108).copied()? != 1
-        || data.get(109..113)? != [0, 0, 0, 0]
         || data.get(121..129)? != [0, 0, 0, 0, 0, 0, 0, 0]
         || data.get(129..133)? != [0, 0, 0, 0]
     {
+        return None;
+    }
+    let native_ok = match data.get(109..113)? {
+        [0, 0, 0, 0] => true,
+        [1, 0, 0, 0] => {
+            let wsol = Pubkey::from_str(arb_constants::WSOL_MINT).ok()?;
+            let native_reserve = u64::from_le_bytes(data.get(113..121)?.try_into().ok()?);
+            mint == wsol && native_reserve > 0
+        }
+        _ => false,
+    };
+    if !native_ok {
         return None;
     }
     Some(u64::from_le_bytes(data.get(64..72)?.try_into().ok()?))
@@ -958,6 +971,112 @@ impl MultiDexRegistry {
                 damm_v2_pool_states.insert(*pool_id, state);
             }
             max_observed_slot = max_observed_slot.max(coherent_slot);
+        }
+
+        // 2f. Refresh Pump.fun BondingCurve accounts together with the canonical
+        // Pump Fees FeeConfig PDA in the same getMultipleAccounts context, so
+        // curves receive verified on-chain fees instead of relying on catalog hints.
+        let mut pump_fun_fee_bps: std::collections::HashMap<PoolId, u16> =
+            std::collections::HashMap::new();
+        let mut pump_fun_coherent_slots: std::collections::HashMap<PoolId, u64> =
+            std::collections::HashMap::new();
+        let pump_fun_program = Pubkey::from_str(arb_constants::PUMP_FUN_PROGRAM_ID).ok();
+        let pump_fees_program = Pubkey::from_str(arb_constants::PUMP_FEES_PROGRAM_ID).ok();
+        if let (Some(pump_prog), Some(fees_prog)) = (pump_fun_program, pump_fees_program) {
+            let (fee_config_pda, fee_config_bump) =
+                Pubkey::find_program_address(&[b"fee_config", pump_prog.as_ref()], &fees_prog);
+            let pump_pools: Vec<PoolId> = self
+                .pools
+                .iter()
+                .filter(|p| p.protocol == DexProtocol::PumpFun)
+                .map(|p| p.pool_id)
+                .collect();
+            for group in pump_pools.chunks(50) {
+                let mut keys = Vec::with_capacity(group.len() + 1);
+                keys.push(fee_config_pda);
+                for pool_id in group {
+                    if !keys.contains(&pool_id.0) {
+                        keys.push(pool_id.0);
+                    }
+                }
+                let mut coherent_data = std::collections::HashMap::new();
+                let mut coherent_owners = std::collections::HashMap::new();
+                let coherent_slot = Self::batch_fetch_accounts(
+                    &self.rpc,
+                    &keys,
+                    &mut coherent_data,
+                    Some(&mut coherent_owners),
+                )
+                .await;
+                if coherent_slot == 0 {
+                    for pool_id in group {
+                        skip_reasons.insert(*pool_id, "pump_fun_coherent_snapshot_failed");
+                    }
+                    continue;
+                }
+                max_observed_slot = max_observed_slot.max(coherent_slot);
+                let Some((fee_slot, fee_bytes)) = coherent_data.get(&fee_config_pda) else {
+                    for pool_id in group {
+                        skip_reasons.insert(*pool_id, "pump_fun_fee_config_missing");
+                    }
+                    continue;
+                };
+                if *fee_slot == 0 || coherent_owners.get(&fee_config_pda) != Some(&fees_prog) {
+                    for pool_id in group {
+                        skip_reasons.insert(*pool_id, "pump_fun_fee_config_owner_invalid");
+                    }
+                    continue;
+                }
+                let Ok(fee_config) = crate::pump_state::PumpFeesFeeConfig::decode(fee_bytes) else {
+                    for pool_id in group {
+                        skip_reasons.insert(*pool_id, "pump_fun_fee_config_decode_failed");
+                    }
+                    continue;
+                };
+                if fee_config.bump != fee_config_bump {
+                    for pool_id in group {
+                        skip_reasons.insert(*pool_id, "pump_fun_fee_config_bump_mismatch");
+                    }
+                    continue;
+                }
+                for pool_id in group {
+                    let Some((curve_slot, curve_bytes)) = coherent_data.get(&pool_id.0) else {
+                        skip_reasons.insert(*pool_id, "pump_fun_bonding_curve_missing");
+                        continue;
+                    };
+                    if *curve_slot == 0
+                        || *fee_slot > *curve_slot
+                        || coherent_owners.get(&pool_id.0) != Some(&pump_prog)
+                    {
+                        skip_reasons
+                            .insert(*pool_id, "pump_fun_bonding_curve_owner_or_slot_invalid");
+                        continue;
+                    }
+                    let Ok(curve) =
+                        arb_dex::pump_fun::PumpFunBondingCurve::decode_account_data(curve_bytes)
+                    else {
+                        skip_reasons.insert(*pool_id, "pump_fun_bonding_curve_decode_failed");
+                        continue;
+                    };
+                    if curve.complete {
+                        skip_reasons.insert(*pool_id, "pump_fun_bonding_curve_complete");
+                        continue;
+                    }
+                    if curve.is_mayhem_mode || curve.is_cashback_coin {
+                        skip_reasons.insert(*pool_id, "pump_fun_mayhem_or_cashback_unsupported");
+                        continue;
+                    }
+                    let Ok(fee_bps) = fee_config.select_pump_fun_fee_bps(&curve, fee_config_bump)
+                    else {
+                        skip_reasons.insert(*pool_id, "pump_fun_fee_schedule_invalid");
+                        continue;
+                    };
+                    pool_data_map.insert(pool_id.0, (*curve_slot, curve_bytes.clone()));
+                    pool_owner_map.insert(pool_id.0, pump_prog);
+                    pump_fun_fee_bps.insert(*pool_id, fee_bps);
+                    pump_fun_coherent_slots.insert(*pool_id, *curve_slot);
+                }
+            }
         }
         // 3. Fetch derived accounts (tick arrays / bin arrays) individually
         let mut derived_pubkeys: Vec<Pubkey> = Vec::new();
@@ -2339,11 +2458,11 @@ impl MultiDexRegistry {
             }
 
             let onchain_fee_bps = match (p.protocol, pool_bytes) {
-                // Pump.fun bonding curves use their own flat FeeConfig schedule;
-                // PumpSwap canonical pools have a separate market-cap tier ladder.
-                // Until the Pump-program FeeConfig PDA/owner is joined and decoded,
-                // do not promote a curve from the 125-bps discovery estimate.
-                (DexProtocol::PumpFun, _) => None,
+                // Pump.fun bonding curves decode their authoritative on-chain
+                // FeeConfig PDA joined coherently in step 2f. PumpSwap pools are
+                // promoted via Yellowstone's PumpSwapState joiner until their
+                // multi-account dependency set is wired into HTTP hydration.
+                (DexProtocol::PumpFun, _) => pump_fun_fee_bps.get(&p.pool_id).copied(),
                 (DexProtocol::PumpSwap, _) => None,
                 (DexProtocol::RaydiumV4, Some(d)) => decode_raydium_fee_bps(d),
                 (DexProtocol::RaydiumCpmm, _) => cpmm_fee_config.and_then(|cfg| {
@@ -2358,7 +2477,9 @@ impl MultiDexRegistry {
                 _ => None,
             };
             let Some(fee_bps) = onchain_fee_bps else {
-                skip_reasons.insert(p.pool_id, "authoritative_onchain_fee_unavailable");
+                skip_reasons
+                    .entry(p.pool_id)
+                    .or_insert("authoritative_onchain_fee_unavailable");
                 debug!(
                     "MultiDexRegistry: {:?} pool {} — on-chain fee undecodable; skipping (fail closed) pool_bytes_len={} clmm_decoded={} dlmm_decoded={}",
                     p.protocol,
@@ -2584,7 +2705,9 @@ impl MultiDexRegistry {
             let (reserve_in, reserve_out) = match p.protocol {
                 DexProtocol::RaydiumV4 => {
                     let Some(snapshot_slot) = v4_coherent_slots.get(&p.pool_id).copied() else {
-                        skip_reasons.insert(p.pool_id, "raydium_v4_coherent_snapshot_missing");
+                        skip_reasons
+                            .entry(p.pool_id)
+                            .or_insert("raydium_v4_coherent_snapshot_missing");
                         continue;
                     };
                     if v4_tradeable.get(&p.pool_id) != Some(&true) {
@@ -3038,6 +3161,14 @@ impl MultiDexRegistry {
                     continue;
                 };
                 slot
+            } else if p.protocol == DexProtocol::PumpFun {
+                let Some(slot) = pump_fun_coherent_slots.get(&p.pool_id).copied() else {
+                    skip_reasons
+                        .entry(p.pool_id)
+                        .or_insert("pump_fun_coherent_snapshot_missing");
+                    continue;
+                };
+                Slot(slot)
             } else {
                 effective_slot
             };
@@ -3653,8 +3784,22 @@ mod raydium_v4_hydration_tests {
         data[72] = 1; // delegate COption::Some
         assert_eq!(decode_v4_token_vault(&data, mint, authority), None);
         data[72] = 0;
-        data[109] = 1; // native reserve COption::Some
+        data[109] = 1; // native reserve COption::Some on non-WSOL mint must fail
         assert_eq!(decode_v4_token_vault(&data, mint, authority), None);
+
+        // Wrapped SOL vault with native reserve COption::Some and non-zero rent reserve succeeds.
+        let wsol = Pubkey::from_str(arb_constants::WSOL_MINT).unwrap();
+        let mut wsol_data = data.clone();
+        wsol_data[0..32].copy_from_slice(wsol.as_ref());
+        wsol_data[109..113].copy_from_slice(&[1, 0, 0, 0]);
+        wsol_data[113..121].copy_from_slice(&2_039_280u64.to_le_bytes());
+        assert_eq!(
+            decode_v4_token_vault(&wsol_data, wsol, authority),
+            Some(123_456)
+        );
+        wsol_data[113..121].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(decode_v4_token_vault(&wsol_data, wsol, authority), None);
+
         data[109] = 0;
         data[121] = 1; // non-zero delegated_amount
         assert_eq!(decode_v4_token_vault(&data, mint, authority), None);

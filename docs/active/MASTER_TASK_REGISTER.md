@@ -1,4 +1,4 @@
-﻿# Master Task Register
+# Master Task Register
 
 This register is the single authoritative ledger for engineering task tracking, execution status, and verification evidence across all roadmap phases.
 

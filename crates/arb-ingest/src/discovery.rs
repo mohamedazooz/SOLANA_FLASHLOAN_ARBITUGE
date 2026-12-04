@@ -39,10 +39,12 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// Orca's public catalog: address, both mints + decimals, TVL, LP fee.
-pub const ORCA_CATALOG_URL: &str = "https://api.orca.so/v1/whirlpool/list";
+/// Orca's public v2 pool catalog: server-side TVL sorted, small JSON payload.
+pub const ORCA_CATALOG_URL: &str = "https://api.orca.so/v2/solana/pools";
 /// Raydium's v3 catalog (standard AMM pools, sorted by liquidity server-side).
 pub const RAYDIUM_POOL_LIST_URL: &str = "https://api-v3.raydium.io/pools/info/list";
+/// Meteora DAMM v2 (cp_amm) catalog API sorted by TVL.
+pub const METEORA_DAMM_V2_API_URL: &str = "https://damm-v2.datapi.meteora.ag/pools";
 /// DexScreener: every pair trading a given mint, ranked by liquidity.
 pub const DEXSCREENER_TOKEN_PAIRS: &str = "https://api.dexscreener.com/token-pairs/v1/solana";
 /// DexScreener: general search endpoint for active DEX pairs.
@@ -156,7 +158,7 @@ pub struct PoolDiscovery {
 impl PoolDiscovery {
     pub fn new(rpc: RpcPool) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(35))
+            .timeout(Duration::from_secs(12))
             .user_agent("arb-bot-discovery/1.0")
             .build()
             .unwrap_or_default();
@@ -165,6 +167,55 @@ impl PoolDiscovery {
             http,
             decimals_cache: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Persist a discovered watch set (pool addresses & static metadata only,
+    /// never prices or reserves) so restarts can launch WS ingestion at once.
+    pub fn save_watch_set_cache(
+        path: &std::path::Path,
+        pools: &[DiscoveredPoolState],
+    ) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let payload = WatchSetCacheFile {
+            cached_at_unix_secs: now_secs,
+            pools: pools.iter().map(CachedDiscoveredPool::from).collect(),
+        };
+        let bytes = serde_json::to_vec(&payload)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Load a cached watch set if it exists, parses cleanly, and is younger than
+    /// `max_age`. Cached pools are still hydrated from chain every tick.
+    pub fn load_watch_set_cache(
+        path: &std::path::Path,
+        max_age: Duration,
+    ) -> Option<Vec<DiscoveredPoolState>> {
+        let raw = std::fs::read(path).ok()?;
+        let parsed: WatchSetCacheFile = serde_json::from_slice(&raw).ok()?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now_secs.saturating_sub(parsed.cached_at_unix_secs) > max_age.as_secs() {
+            return None;
+        }
+        let pools: Vec<DiscoveredPoolState> = parsed
+            .pools
+            .iter()
+            .filter_map(|p| p.to_discovered())
+            .collect();
+        (!pools.is_empty()).then_some(pools)
     }
 
     /// Backwards-compatible entry point: sweep with default bounds, using
@@ -193,12 +244,63 @@ impl PoolDiscovery {
 
         let mut found: Vec<DiscoveredPoolState> = Vec::new();
         let catalog_fetch_limit = cfg.max_pools.max(cfg.max_per_venue * 6).max(250);
+        let pump_client = crate::pumpfun_discovery::PumpFunDiscoveryClient::new();
 
-        if cfg.include_orca {
-            match self
-                .discover_orca(cfg.min_tvl_usd, catalog_fetch_limit)
-                .await
-            {
+        let orca_fut = async {
+            if cfg.include_orca {
+                Some(
+                    self.discover_orca(cfg.min_tvl_usd, catalog_fetch_limit)
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
+        let raydium_fut = async {
+            if cfg.include_raydium {
+                Some(
+                    self.discover_raydium(cfg.min_tvl_usd, catalog_fetch_limit)
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
+        let meteora_fut = async {
+            if !cfg.include_meteora {
+                return (Vec::new(), None, None);
+            }
+            let hub_futs = cfg.hub_mints.iter().map(|hub| async move {
+                (
+                    hub.0,
+                    self.discover_meteora_meteora_hub(hub, cfg.min_tvl_usd)
+                        .await,
+                )
+            });
+            let (hub_res, search_res, damm_res) = tokio::join!(
+                futures::future::join_all(hub_futs),
+                self.discover_meteora_search(cfg.min_tvl_usd),
+                self.discover_meteora_damm_v2(cfg.min_tvl_usd, catalog_fetch_limit),
+            );
+            (hub_res, Some(search_res), Some(damm_res))
+        };
+        let pump_fut = async {
+            if cfg.include_pump_fun {
+                Some(pump_client.fetch_top_coins(cfg.max_per_venue.max(50)).await)
+            } else {
+                None
+            }
+        };
+
+        let (
+            orca_res,
+            raydium_res,
+            (meteora_hub_res, meteora_search_res, meteora_damm_res),
+            pump_res,
+        ) = tokio::join!(orca_fut, raydium_fut, meteora_fut, pump_fut);
+
+        if let Some(res) = orca_res {
+            match res {
                 Ok(pools) => {
                     info!("  Orca catalog: {} pools above TVL floor", pools.len());
                     found.extend(pools);
@@ -207,11 +309,8 @@ impl PoolDiscovery {
             }
         }
 
-        if cfg.include_raydium {
-            match self
-                .discover_raydium(cfg.min_tvl_usd, catalog_fetch_limit)
-                .await
-            {
+        if let Some(res) = raydium_res {
+            match res {
                 Ok(pools) => {
                     info!(
                         "  Raydium v3 catalog: {} pools above TVL floor",
@@ -223,22 +322,18 @@ impl PoolDiscovery {
             }
         }
 
-        if cfg.include_meteora {
-            for hub in &cfg.hub_mints {
-                match self
-                    .discover_meteora_meteora_hub(hub, cfg.min_tvl_usd)
-                    .await
-                {
-                    Ok(pools) => {
-                        let n = pools.len();
-                        found.extend(pools);
-                        debug!("  Meteora via hub {}: {n} pools", hub.0);
-                    }
-                    Err(e) => warn!("  Meteora hub {} discovery failed: {e}", hub.0),
+        for (hub_pk, res) in meteora_hub_res {
+            match res {
+                Ok(pools) => {
+                    let n = pools.len();
+                    found.extend(pools);
+                    debug!("  Meteora via hub {hub_pk}: {n} pools");
                 }
+                Err(e) => warn!("  Meteora hub {hub_pk} discovery failed: {e}"),
             }
-
-            match self.discover_meteora_search(cfg.min_tvl_usd).await {
+        }
+        if let Some(res) = meteora_search_res {
+            match res {
                 Ok(pools) => {
                     info!(
                         "  Meteora DLMM search discovered {} candidate pools",
@@ -249,11 +344,21 @@ impl PoolDiscovery {
                 Err(e) => debug!("  Meteora DLMM search note: {e}"),
             }
         }
+        if let Some(res) = meteora_damm_res {
+            match res {
+                Ok(pools) => {
+                    info!(
+                        "  Meteora DAMM v2 catalog discovered {} pools above TVL floor",
+                        pools.len()
+                    );
+                    found.extend(pools);
+                }
+                Err(e) => warn!("  Meteora DAMM v2 catalog discovery failed: {e}"),
+            }
+        }
 
-        if cfg.include_pump_fun {
-            // 1. Dynamic API discovery of top active bonding curves (BankkRoll / pump.fun API)
-            let pump_client = crate::pumpfun_discovery::PumpFunDiscoveryClient::new();
-            match pump_client.fetch_top_coins(cfg.max_per_venue.max(50)).await {
+        if let Some(res) = pump_res {
+            match res {
                 Ok(coins) => {
                     let top_pump = pump_client.select_top_n(&coins, cfg.max_per_venue);
                     if !top_pump.is_empty() {
@@ -268,7 +373,9 @@ impl PoolDiscovery {
                     warn!("  Pump.fun direct API discovery failed, falling back to pairing: {e}");
                 }
             }
+        }
 
+        if cfg.include_pump_fun {
             // 2. Cross-venue pairing: find multi-venue tokens existing on both AMMs and Pump.fun
             if let Ok(pump_prog) = Pubkey::from_str(arb_constants::PUMP_FUN_PROGRAM_ID) {
                 if let Ok(wsol_pk) = Pubkey::from_str(arb_constants::WSOL_MINT) {
@@ -396,8 +503,14 @@ impl PoolDiscovery {
     /// intermittently return malformed or empty responses.
     async fn get_json(&self, url: &str) -> anyhow::Result<serde_json::Value> {
         let mut last: Option<anyhow::Error> = None;
-        for attempt in 0..4 {
-            match self.http.get(url).send().await {
+        for attempt in 0..3 {
+            match self
+                .http
+                .get(url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+            {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(ok) => match ok.json::<serde_json::Value>().await {
                         Ok(v) => return Ok(v),
@@ -423,12 +536,12 @@ impl PoolDiscovery {
                     warn!("catalog request failed on attempt {}: {}", attempt + 1, msg);
                 }
             }
-            if attempt < 3 {
-                let backoff_ms = 500u64 * (2u64.pow(attempt as u32));
+            if attempt < 2 {
+                let backoff_ms = 300u64 * (2u64.pow(attempt as u32));
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("catalog request failed after 4 attempts")))
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("catalog request failed after 3 attempts")))
     }
 
     /// Raydium pools from the v3 catalog across AMM v4, CPMM, and CLMM.
@@ -571,85 +684,31 @@ impl PoolDiscovery {
         Ok(out)
     }
 
-    /// Orca Whirlpool catalog. Decentralised fee tiers (1, 2, 4, 5, 8, 16, 64,
-    /// 128... bps) come straight from the catalog and are re-verified on chain.
+    /// Orca Whirlpool catalog (v2 sorted by TVL descending, with v1 fallback parser).
     async fn discover_orca(
         &self,
         min_tvl: f64,
         limit: usize,
     ) -> anyhow::Result<Vec<DiscoveredPoolState>> {
-        let body = self.get_json(ORCA_CATALOG_URL).await?;
+        let size = limit.clamp(20, 250);
+        let url = format!("{ORCA_CATALOG_URL}?sortBy=tvl&sortDirection=desc&size={size}");
+        let body = self.get_json(&url).await?;
+        parse_orca_catalog_value(&body, min_tvl, limit)
+    }
 
-        let pools = body
-            .get("whirlpools")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow::anyhow!("orca catalog: missing `whirlpools` array"))?;
-
-        let mut out = Vec::new();
-        for p in pools {
-            let tvl = p.get("tvl").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if tvl < min_tvl {
-                continue;
-            }
-            let token_a = match p.get("tokenA") {
-                Some(t) => t,
-                None => continue,
-            };
-            let token_b = match p.get("tokenB") {
-                Some(t) => t,
-                None => continue,
-            };
-            // Token-2022 pools can carry transfer fees/extensions the quote does
-            // not model — skip them rather than misprice them.
-            if token_a.get("token2022").and_then(|v| v.as_bool()) == Some(true)
-                || token_b.get("token2022").and_then(|v| v.as_bool()) == Some(true)
-            {
-                continue;
-            }
-            let (Some(mint_a), Some(mint_b)) = (
-                token_a.get("mint").and_then(|v| v.as_str()),
-                token_b.get("mint").and_then(|v| v.as_str()),
-            ) else {
-                continue;
-            };
-            let (Ok(base), Ok(quote)) = (Pubkey::from_str(mint_a), Pubkey::from_str(mint_b)) else {
-                continue;
-            };
-            let Some(addr) = p.get("address").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Ok(pool) = Pubkey::from_str(addr) else {
-                continue;
-            };
-            // Orca publishes the LP fee as a fraction (0.0004 == 4 bps).
-            let fee_bps = p
-                .get("lpFeeRate")
-                .and_then(|v| v.as_f64())
-                .map(|f| (f * 10_000.0).round() as u16)
-                .unwrap_or(0);
-            out.push(DiscoveredPoolState {
-                pool_id: PoolId(pool),
-                protocol: DexProtocol::OrcaWhirlpool,
-                base_mint: MintId(base),
-                quote_mint: MintId(quote),
-                base_vault: pool,
-                quote_vault: pool,
-                decimals_a: token_a
-                    .get("decimals")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                decimals_b: token_b
-                    .get("decimals")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u8,
-                fee_bps,
-                liquidity_usd: tvl,
-            });
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
+    /// Meteora DAMM v2 (`cp_amm`) catalog sorted by TVL descending.
+    /// Hydration enforces full same-context Pool/Vault/Mint/Clock verification
+    /// and preserves execution capability gating.
+    async fn discover_meteora_damm_v2(
+        &self,
+        min_tvl: f64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<DiscoveredPoolState>> {
+        let page_size = limit.clamp(20, 250);
+        let url =
+            format!("{METEORA_DAMM_V2_API_URL}?page=1&page_size={page_size}&sort_by=tvl:desc");
+        let body = self.get_json(&url).await?;
+        parse_meteora_damm_v2_catalog(&body, min_tvl, limit)
     }
 
     /// Meteora DLMM pools that trade `hub`. The `DLMM` label separates the
@@ -1266,4 +1325,345 @@ mod tests {
             20
         );
     }
+
+    #[test]
+    fn parses_orca_v2_and_filters_adaptive_or_token2022() {
+        let v2 = serde_json::json!({
+            "data": [
+                {
+                    "address": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
+                    "tvlUsdc": "18374148.38",
+                    "feeRate": 400,
+                    "hasWarning": false,
+                    "adaptiveFeeEnabled": false,
+                    "tokenA": {
+                        "address": "So11111111111111111111111111111111111111112",
+                        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "decimals": 9
+                    },
+                    "tokenB": {
+                        "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "decimals": 6
+                    }
+                },
+                {
+                    "address": "BqCfmajD2y3sC9nM6H7Z2e3WeM4W3fQ2c5S7rU9vW1xY",
+                    "tvlUsdc": "18713956.34",
+                    "feeRate": 100,
+                    "hasWarning": false,
+                    "adaptiveFeeEnabled": true,
+                    "tokenA": {
+                        "address": "So11111111111111111111111111111111111111112",
+                        "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                        "decimals": 9
+                    },
+                    "tokenB": {
+                        "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "decimals": 6
+                    }
+                }
+            ]
+        });
+        let pools = parse_orca_catalog_value(&v2, 10_000.0, 50).unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].fee_bps, 4);
+        assert_eq!(pools[0].decimals_a, 9);
+        assert_eq!(pools[0].decimals_b, 6);
+    }
+
+    #[test]
+    fn parses_meteora_damm_v2_catalog_payload() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "address": "F6L1RKAKwNuWwyCwweja6uxAkRv41XFTRWmg8tKGkn83",
+                    "vault_x": "AXxZv69K6EBZ22PNZwfdkAPLGYuXLNs4FXyG7yaWzf7i",
+                    "vault_y": "9ePpyKJYstsrPCGP2yCKQbTfwuwUQ8pc2NA1pi6EDCDd",
+                    "tvl": 2512485.26,
+                    "is_blacklisted": false,
+                    "token_x": {
+                        "address": "So11111111111111111111111111111111111111112",
+                        "decimals": 9
+                    },
+                    "token_y": {
+                        "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                        "decimals": 6
+                    },
+                    "pool_config": {
+                        "base_fee_pct": 0.25
+                    }
+                }
+            ]
+        });
+        let pools = parse_meteora_damm_v2_catalog(&payload, 10_000.0, 50).unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].protocol, DexProtocol::MeteoraDammV2);
+        assert_eq!(pools[0].fee_bps, 25);
+        assert_eq!(pools[0].decimals_a, 9);
+        assert_eq!(pools[0].decimals_b, 6);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WatchSetCacheFile {
+    cached_at_unix_secs: u64,
+    pools: Vec<CachedDiscoveredPool>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedDiscoveredPool {
+    pool_id: String,
+    protocol: DexProtocol,
+    base_mint: String,
+    quote_mint: String,
+    base_vault: String,
+    quote_vault: String,
+    decimals_a: u8,
+    decimals_b: u8,
+    fee_bps: u16,
+    liquidity_usd: f64,
+}
+
+impl From<&DiscoveredPoolState> for CachedDiscoveredPool {
+    fn from(p: &DiscoveredPoolState) -> Self {
+        Self {
+            pool_id: p.pool_id.0.to_string(),
+            protocol: p.protocol,
+            base_mint: p.base_mint.0.to_string(),
+            quote_mint: p.quote_mint.0.to_string(),
+            base_vault: p.base_vault.to_string(),
+            quote_vault: p.quote_vault.to_string(),
+            decimals_a: p.decimals_a,
+            decimals_b: p.decimals_b,
+            fee_bps: p.fee_bps,
+            liquidity_usd: p.liquidity_usd,
+        }
+    }
+}
+
+impl CachedDiscoveredPool {
+    fn to_discovered(&self) -> Option<DiscoveredPoolState> {
+        Some(DiscoveredPoolState {
+            pool_id: PoolId(Pubkey::from_str(&self.pool_id).ok()?),
+            protocol: self.protocol,
+            base_mint: MintId(Pubkey::from_str(&self.base_mint).ok()?),
+            quote_mint: MintId(Pubkey::from_str(&self.quote_mint).ok()?),
+            base_vault: Pubkey::from_str(&self.base_vault).ok()?,
+            quote_vault: Pubkey::from_str(&self.quote_vault).ok()?,
+            decimals_a: self.decimals_a,
+            decimals_b: self.decimals_b,
+            fee_bps: self.fee_bps,
+            liquidity_usd: self.liquidity_usd,
+        })
+    }
+}
+
+fn json_f64(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+        .filter(|v| v.is_finite())
+}
+
+fn parse_orca_catalog_value(
+    body: &serde_json::Value,
+    min_tvl: f64,
+    limit: usize,
+) -> anyhow::Result<Vec<DiscoveredPoolState>> {
+    if let Some(pools) = body.get("data").and_then(|v| v.as_array()) {
+        let mut out = Vec::new();
+        for p in pools {
+            if p.get("hasWarning").and_then(|v| v.as_bool()) == Some(true)
+                || p.get("adaptiveFeeEnabled").and_then(|v| v.as_bool()) == Some(true)
+            {
+                continue;
+            }
+            let tvl = p.get("tvlUsdc").and_then(json_f64).unwrap_or(0.0);
+            if tvl < min_tvl {
+                continue;
+            }
+            let (Some(token_a), Some(token_b)) = (p.get("tokenA"), p.get("tokenB")) else {
+                continue;
+            };
+            if token_a.get("programId").and_then(|v| v.as_str())
+                != Some(arb_constants::TOKEN_PROGRAM_ID)
+                || token_b.get("programId").and_then(|v| v.as_str())
+                    != Some(arb_constants::TOKEN_PROGRAM_ID)
+            {
+                continue;
+            }
+            let (Some(mint_a), Some(mint_b)) = (
+                token_a.get("address").and_then(|v| v.as_str()),
+                token_b.get("address").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            let (Ok(base), Ok(quote)) = (Pubkey::from_str(mint_a), Pubkey::from_str(mint_b)) else {
+                continue;
+            };
+            let Some(addr) = p.get("address").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(pool) = Pubkey::from_str(addr) else {
+                continue;
+            };
+            let fee_rate = p.get("feeRate").and_then(|v| v.as_u64()).unwrap_or(0);
+            let fee_bps = u16::try_from(fee_rate.div_ceil(100)).unwrap_or(u16::MAX);
+            out.push(DiscoveredPoolState {
+                pool_id: PoolId(pool),
+                protocol: DexProtocol::OrcaWhirlpool,
+                base_mint: MintId(base),
+                quote_mint: MintId(quote),
+                base_vault: pool,
+                quote_vault: pool,
+                decimals_a: token_a
+                    .get("decimals")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u8,
+                decimals_b: token_b
+                    .get("decimals")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u8,
+                fee_bps,
+                liquidity_usd: tvl,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
+    let pools = body
+        .get("whirlpools")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("orca catalog: missing `data` or `whirlpools` array"))?;
+
+    let mut out = Vec::new();
+    for p in pools {
+        let tvl = p.get("tvl").and_then(json_f64).unwrap_or(0.0);
+        if tvl < min_tvl {
+            continue;
+        }
+        let (Some(token_a), Some(token_b)) = (p.get("tokenA"), p.get("tokenB")) else {
+            continue;
+        };
+        if token_a.get("token2022").and_then(|v| v.as_bool()) == Some(true)
+            || token_b.get("token2022").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let (Some(mint_a), Some(mint_b)) = (
+            token_a.get("mint").and_then(|v| v.as_str()),
+            token_b.get("mint").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let (Ok(base), Ok(quote)) = (Pubkey::from_str(mint_a), Pubkey::from_str(mint_b)) else {
+            continue;
+        };
+        let Some(addr) = p.get("address").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(pool) = Pubkey::from_str(addr) else {
+            continue;
+        };
+        let fee_bps = p
+            .get("lpFeeRate")
+            .and_then(|v| v.as_f64())
+            .map(|f| (f * 10_000.0).round() as u16)
+            .unwrap_or(0);
+        out.push(DiscoveredPoolState {
+            pool_id: PoolId(pool),
+            protocol: DexProtocol::OrcaWhirlpool,
+            base_mint: MintId(base),
+            quote_mint: MintId(quote),
+            base_vault: pool,
+            quote_vault: pool,
+            decimals_a: token_a
+                .get("decimals")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8,
+            decimals_b: token_b
+                .get("decimals")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8,
+            fee_bps,
+            liquidity_usd: tvl,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_meteora_damm_v2_catalog(
+    body: &serde_json::Value,
+    min_tvl: f64,
+    limit: usize,
+) -> anyhow::Result<Vec<DiscoveredPoolState>> {
+    let pools = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("meteora damm v2 catalog: missing `data` array"))?;
+
+    let mut out = Vec::new();
+    for p in pools {
+        if p.get("is_blacklisted").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let tvl = p.get("tvl").and_then(json_f64).unwrap_or(0.0);
+        if tvl < min_tvl {
+            continue;
+        }
+        let (Some(addr), Some(vx), Some(vy), Some(tx), Some(ty)) = (
+            p.get("address").and_then(|v| v.as_str()),
+            p.get("vault_x").and_then(|v| v.as_str()),
+            p.get("vault_y").and_then(|v| v.as_str()),
+            p.get("token_x"),
+            p.get("token_y"),
+        ) else {
+            continue;
+        };
+        let (Some(mx), Some(my)) = (
+            tx.get("address").and_then(|v| v.as_str()),
+            ty.get("address").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let (Ok(pool), Ok(base), Ok(quote), Ok(base_vault), Ok(quote_vault)) = (
+            Pubkey::from_str(addr),
+            Pubkey::from_str(mx),
+            Pubkey::from_str(my),
+            Pubkey::from_str(vx),
+            Pubkey::from_str(vy),
+        ) else {
+            continue;
+        };
+        let fee_bps = p
+            .get("pool_config")
+            .and_then(|cfg| cfg.get("base_fee_pct"))
+            .and_then(json_f64)
+            .map(|pct| (pct.max(0.0) * 100.0).ceil().min(10_000.0) as u16)
+            .unwrap_or(25);
+        out.push(DiscoveredPoolState {
+            pool_id: PoolId(pool),
+            protocol: DexProtocol::MeteoraDammV2,
+            base_mint: MintId(base),
+            quote_mint: MintId(quote),
+            base_vault,
+            quote_vault,
+            decimals_a: tx.get("decimals").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+            decimals_b: ty.get("decimals").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+            fee_bps,
+            liquidity_usd: tvl,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }

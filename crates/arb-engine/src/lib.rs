@@ -1187,7 +1187,12 @@ impl MarketGraph {
                 if probe >= upper {
                     break;
                 }
-                probe = probe.saturating_mul(2).min(upper);
+                probe = probe
+                    .saturating_mul(3)
+                    .checked_div(2)
+                    .unwrap_or(upper)
+                    .max(probe.saturating_add(1))
+                    .min(upper);
             }
             let mut low = first_feasible?;
             let mut high = upper;
@@ -1768,10 +1773,59 @@ impl MarketGraph {
         }
         match edge.kind {
             PoolKind::Clmm => {
-                // Active-tick capacity truncates liquidity at the first tick
-                // even when more tick arrays are loaded. Let exact quote
-                // feasibility traverse those arrays and fail closed at their edge.
-                None
+                // Bounded capacity check across the loaded tick-array window:
+                // probe geometrically to find a feasible input and exact array
+                // exhaustion ceiling, then binary-search the exact boundary so
+                // route sizing never overshoots loaded CLMM arrays blindly.
+                let clmm = edge.clmm.as_ref()?;
+                if clmm.sqrt_price == 0 || clmm.tick_arrays.is_empty() {
+                    return Some(0);
+                }
+                let gamma = 10_000u128.saturating_sub(u128::from(edge.fee_bps));
+                let can_quote = |dx: u64| -> bool {
+                    quote_pool_with_dlmm_cache(
+                        PoolKind::Clmm,
+                        u128::from(dx),
+                        edge.reserve_in,
+                        edge.reserve_out,
+                        gamma,
+                        Some(edge),
+                        None,
+                    )
+                    .is_some_and(|q| q.amount_out > 0)
+                };
+
+                let mut probe = 1u64;
+                let mut last_ok: Option<u64> = None;
+                let mut first_fail_after_ok: Option<u64> = None;
+                let ceiling = 1u64 << 60;
+                loop {
+                    if can_quote(probe) {
+                        last_ok = Some(probe);
+                    } else if last_ok.is_some() {
+                        first_fail_after_ok = Some(probe);
+                        break;
+                    }
+                    if probe >= ceiling {
+                        break;
+                    }
+                    probe = probe.saturating_mul(2).min(ceiling);
+                }
+                let Some(mut low) = last_ok else {
+                    return Some(0);
+                };
+                let Some(mut high) = first_fail_after_ok else {
+                    return None;
+                };
+                while low + 1 < high {
+                    let mid = low + (high - low) / 2;
+                    if can_quote(mid) {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                Some(low)
             }
             PoolKind::Dlmm => {
                 let d = edge.dlmm.as_ref()?;
@@ -3210,6 +3264,70 @@ mod tests {
         let protocols: Vec<DexProtocol> = opp.hops.iter().map(|h| h.protocol).collect();
         assert!(protocols.contains(&DexProtocol::PumpFun));
         assert!(protocols.contains(&DexProtocol::RaydiumV4));
+    }
+
+    #[test]
+    fn clmm_edge_capacity_clamps_to_loaded_tick_arrays() {
+        let edge = MarketEdge {
+            pool_id: PoolId(solana_pubkey::Pubkey::new_unique()),
+            protocol: DexProtocol::RaydiumClmm,
+            kind: PoolKind::Clmm,
+            from_mint: MintId::new([1; 32]),
+            to_mint: MintId::new([2; 32]),
+            pool_base: MintId::new([1; 32]),
+            pool_quote: MintId::new([2; 32]),
+            reserve_in: 1_000_000_000_000,
+            reserve_out: 1_000_000,
+            fee_bps: 25,
+            fee_numerator: 2_500,
+            fee_denominator: 10_000,
+            raydium_cpmm_fee: None,
+            clmm: Some(arb_types::ClmmState {
+                sqrt_price: 1u128 << 64,
+                liquidity: 1_000_000_000,
+                tick_current: 70,
+                tick_spacing: 1,
+                fee_rate: 2_500,
+                tick_arrays: vec![arb_types::ClmmTickArray {
+                    start_tick_index: 60,
+                    account_pubkey: None,
+                    account_slot: None,
+                    ticks: vec![],
+                }],
+            }),
+            dlmm: None,
+            pump_fun: None,
+            damm_v2: None,
+            transfer_fee_bps: 0,
+            token_programs: Default::default(),
+            token2022_fee_context: None,
+            execution_accounts: None,
+            active_bin_id: None,
+        };
+        let cap = MarketGraph::edge_max_input_capacity(&edge)
+            .expect("CLMM with single tick array must report finite hydrated capacity");
+        assert!(cap > 0);
+        assert!(
+            quote_pool(
+                PoolKind::Clmm,
+                u128::from(cap),
+                edge.reserve_in,
+                edge.reserve_out,
+                9_975,
+                Some(&edge)
+            ) > 0
+        );
+        assert_eq!(
+            quote_pool(
+                PoolKind::Clmm,
+                u128::from(cap + 1),
+                edge.reserve_in,
+                edge.reserve_out,
+                9_975,
+                Some(&edge)
+            ),
+            0
+        );
     }
 }
 
